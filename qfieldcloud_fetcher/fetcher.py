@@ -383,6 +383,18 @@ def main():
     marker_path = os.path.join(data_path, ".qfc_changed")
     summary_path = os.path.join(data_path, "last_fetch_summary.json")
 
+    def write_no_changes_summary(projects_selected: list[str] | None = None, downloaded_files: int = 0) -> None:
+        with suppress(FileNotFoundError):
+            os.remove(marker_path)
+        summary = {
+            "mode": args.mode,
+            "had_changes": False,
+            "projects_selected": projects_selected or [],
+            "downloaded_files": downloaded_files,
+        }
+        with open(summary_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+
     state_path = args.state_file or os.path.join(data_path, "state.json")
     state = load_state(state_path)
     state_files: Dict[str, Dict[str, Any]] = state.get("files", {})
@@ -477,9 +489,7 @@ def main():
 
         if choice == "n":
             print("No action selected. Exiting.")
-            summary = {"mode": args.mode, "had_changes": False, "projects_selected": [], "downloaded_files": 0}
-            with open(summary_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2)
+            write_no_changes_summary()
             return
 
         elif choice == "l":
@@ -489,9 +499,7 @@ def main():
             projects_to_fetch = [pid for pid, info in preview.items() if info["changed"]]
             if not projects_to_fetch:
                 print("No changed projects. Nothing to do.")
-                summary = {"mode": args.mode, "had_changes": False, "projects_selected": [], "downloaded_files": 0}
-                with open(summary_path, "w", encoding="utf-8") as f:
-                    json.dump(summary, f, indent=2)
+                write_no_changes_summary()
                 return
 
         elif choice == "s":
@@ -506,9 +514,7 @@ def main():
             projects_to_fetch = picks
             if not projects_to_fetch:
                 print("No valid selection. Exiting.")
-                summary = {"mode": args.mode, "had_changes": False, "projects_selected": [], "downloaded_files": 0}
-                with open(summary_path, "w", encoding="utf-8") as f:
-                    json.dump(summary, f, indent=2)
+                write_no_changes_summary()
                 return
 
         elif choice == "p":
@@ -524,9 +530,7 @@ def main():
 
         else:
             print("Unrecognized choice. Exiting.")
-            summary = {"mode": args.mode, "had_changes": False, "projects_selected": [], "downloaded_files": 0}
-            with open(summary_path, "w", encoding="utf-8") as f:
-                json.dump(summary, f, indent=2)
+            write_no_changes_summary()
             return
     else:
         projects_to_fetch = default_selection()
@@ -543,14 +547,7 @@ def main():
 
     if args.dry_run:
         print("\n--dry-run: exiting before any download.")
-        summary = {
-            "mode": args.mode,
-            "had_changes": False,
-            "projects_selected": [preview[pid]["name"] for pid in projects_to_fetch],
-            "downloaded_files": 0,
-        }
-        with open(summary_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
+        write_no_changes_summary(projects_selected=[preview[pid]["name"] for pid in projects_to_fetch])
         return
 
     # Prepare base dirs (do not wipe pictures root by default)
@@ -586,8 +583,6 @@ def main():
 
     if not projects_to_fetch:
         print("No project selected/changed. Nothing to fetch.")
-        with suppress(FileNotFoundError):
-            os.remove(marker_path)
         new_state_files: Dict[str, Dict[str, Any]] = {}
         for pid, urls in gpkg_urls_by_project.items():
             for u in urls:
@@ -597,14 +592,7 @@ def main():
         state["files"] = new_state_files
         state["last_pull"] = utcnow_iso()
         save_state(state, state_path)
-        summary = {
-            "mode": args.mode,
-            "had_changes": False,
-            "projects_selected": [],
-            "downloaded_files": 0,
-        }
-        with open(summary_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
+        write_no_changes_summary()
         return
 
     print("Projects to fetch:", ", ".join(f"{proj_id_to_name[pid]}({pid})" for pid in projects_to_fetch))

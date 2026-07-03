@@ -149,7 +149,7 @@ fi
 echo "Fetcher summary: projects_selected='${PROJECTS_SELECTED}', downloaded_files=${DOWNLOADED_FILES}, had_changes=${HAD_CHANGES}"
 
 MARKER="${DATA_PATH}/.qfc_changed"
-if [[ ! -f "$MARKER" ]]; then
+if [[ "${HAD_CHANGES}" != "true" || ! -f "$MARKER" ]]; then
   echo "No QFieldCloud changes — stopping pipeline."
   STATUS="skipped"
   record_status "skipped" "no_changes"
