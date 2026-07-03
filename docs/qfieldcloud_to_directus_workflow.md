@@ -170,6 +170,7 @@ poetry run python3 qfieldcloud_fetcher/pictures_finalizer.py --project manaslu -
 ```
 
 Use force mode carefully. Normal mode is safer because it only deletes remote JPGs when the pipeline recorded them as processed.
+The staged raw backup in `NEXTCLOUD_FOLDER/pictures_raw/` is removed after successful QFieldCloud deletion. Use `--keep-raw` only if you explicitly want to keep that extra backup copy.
 
 ## Manaslu Example
 
@@ -233,14 +234,17 @@ This deletes queued QFieldCloud `DCIM/...jpg` files only when:
 ```text
 1. the entry is in DATA_PATH/pending_remote_deletes.json
 2. the picture is marked processed in DATA_PATH/processed_ok.json
-3. the matching raw copy exists in NEXTCLOUD_FOLDER/pictures_raw/
+3. the final processed picture exists in NEXTCLOUD_FOLDER/pictures/
+4. the matching raw copy exists in NEXTCLOUD_FOLDER/pictures_raw/
 ```
 
-When remote deletion succeeds, the finalizer also removes the matching raw JPG from:
+When remote deletion succeeds, the finalizer also removes the matching staged raw JPG from:
 
 ```text
 NEXTCLOUD_FOLDER/pictures_raw/<project>/<layer>/<filename>.jpg
 ```
+
+Use `--keep-raw` to leave this extra backup copy untouched.
 
 Processed import-ready photos remain in:
 
@@ -286,4 +290,3 @@ Check the latest pipeline log:
 ```bash
 less /media/data/qfieldcloud_data/logs/pipeline_latest.log
 ```
-

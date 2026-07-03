@@ -21,6 +21,44 @@ def save_json_atomic(obj, path):
         json.dump(obj, f, indent=2, sort_keys=True)
     tmp.replace(p)
 
+def path_is_under(path: Path, root: Path) -> bool:
+    try:
+        path.resolve(strict=False).relative_to(root.resolve(strict=False))
+        return True
+    except ValueError:
+        return False
+
+def final_picture_exists(processed_entry, nextcloud_root, project, layer):
+    if not isinstance(processed_entry, dict):
+        return False, None
+
+    final_root = Path(nextcloud_root) / "pictures"
+    candidates = []
+    final_path = processed_entry.get("final_path")
+    if final_path:
+        candidates.append(Path(final_path))
+
+    final_name = processed_entry.get("final_name")
+    if final_name:
+        candidates.append(final_root / project / layer / final_name)
+
+    seen = set()
+    for candidate in candidates:
+        candidate_key = str(candidate)
+        if candidate_key in seen:
+            continue
+        seen.add(candidate_key)
+
+        if not path_is_under(candidate, final_root):
+            continue
+        try:
+            if candidate.is_file():
+                return True, candidate
+        except PermissionError:
+            continue
+
+    return False, candidates[0] if candidates else None
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Finalize remote deletes and raw cleanup.")
     parser.add_argument("--project", default=None, help="Only process a single project by name.")
@@ -33,6 +71,11 @@ def parse_args() -> argparse.Namespace:
         "--force-remote-delete",
         action="store_true",
         help="Delete remote pictures even if processed_ok/raw checks are not satisfied. Implies --enable-remote-delete.",
+    )
+    parser.add_argument(
+        "--keep-raw",
+        action="store_true",
+        help="Delete QFieldCloud remote pictures but leave staged raw copies in NextCloud.",
     )
     return parser.parse_args()
 
@@ -83,14 +126,14 @@ def main():
         raise SystemExit("Error: Could not authenticate with the server")
 
     keep = []
-    deleted_remote = removed_raw = kept = 0
+    deleted_remote = removed_raw = kept = skipped_other = 0
 
     for e in manifest:
         proj_id = e.get("project_id")
         proj_name = e.get("project_name")
         remote_name = e.get("remote_name")  # DCIM/layer/IMG_123.jpg
         if args.project and proj_name != args.project:
-            keep.append(e); kept += 1; continue
+            keep.append(e); skipped_other += 1; continue
 
         try:
             after = remote_name.split("DCIM/", 1)[1]
@@ -101,13 +144,33 @@ def main():
         # Conditions to allow cleanup:
         # 1) processed_ok says this original is fully processed
         key = f"{proj_name}/{layer}/{original}"
-        is_processed = bool(processed_ok.get(key))
+        processed_entry = processed_ok.get(key)
+        is_processed = bool(processed_entry)
 
-        # 2) raw copy exists (we will remove it now)
+        # 2) final processed picture must be present in NEXTCLOUD_FOLDER/pictures
+        final_exists, final_path = final_picture_exists(processed_entry, nextcloud_root, proj_name, layer)
+        if not final_exists:
+            print(
+                f"Warning: final NextCloud picture missing for {remote_name}; "
+                f"expected under {Path(nextcloud_root) / 'pictures'}"
+                + (f" (candidate: {final_path})" if final_path else "")
+                + ". Keeping remote/raw delete pending."
+            )
+            keep.append(e); kept += 1; continue
+
+        # 3) raw copy exists (we will remove it now)
         raw_path = Path(nextcloud_root) / "pictures_raw" / proj_name / layer / original
-        raw_exists = raw_path.exists()
+        try:
+            raw_exists = raw_path.exists()
+        except PermissionError as ex:
+            if force_remote:
+                raw_exists = False
+                print(f"Warning: cannot check raw copy for {remote_name}; continuing because force delete is enabled: {ex}")
+            else:
+                print(f"Warning: cannot check raw copy for {remote_name}; keeping remote delete pending: {ex}")
+                keep.append(e); kept += 1; continue
 
-        if (is_processed and raw_exists) or force_remote:
+        if final_exists and ((is_processed and raw_exists) or force_remote):
             try:
                 client.delete_files(project_id=proj_id, glob_patterns=[remote_name])
                 deleted_remote += 1
@@ -115,7 +178,7 @@ def main():
                 print(f"Warning: remote delete failed for {remote_name} in project {proj_id}: {ex}")
                 keep.append(e); kept += 1; continue
 
-            if raw_exists:
+            if raw_exists and not args.keep_raw:
                 try:
                     raw_path.unlink(missing_ok=True)
                     removed_raw += 1
@@ -126,7 +189,14 @@ def main():
             keep.append(e); kept += 1
 
     save_json_atomic(keep, manifest_path)
-    print(f"Finalize: remote_deleted={deleted_remote}, raw_removed={removed_raw}, still_pending={kept}")
+    print(
+        "Finalize: "
+        f"remote_deleted={deleted_remote}, "
+        f"raw_removed={removed_raw}, "
+        f"still_pending_project={kept}, "
+        f"skipped_other_projects={skipped_other}, "
+        f"manifest_total_remaining={len(keep)}"
+    )
     ts_path = os.path.join(data_path, ".last_finalize")
     with open(ts_path, "w", encoding="utf-8") as f:
         f.write(datetime.utcnow().isoformat()+"Z")

@@ -204,7 +204,27 @@ def main() -> None:
     )
     if collisions:
         if not args.allow_existing_sample_id_overwrite:
-            print("FATAL: existing sample_id collision(s) detected in Directus. No records were written.")
+            print(
+                "Existing sample_id(s) detected in Directus. "
+                f"Skipping {len(collisions)} existing record(s) and creating only new observations."
+            )
+            for collision in list(collisions.values())[:20]:
+                sample_id = collision.get("sample_id")
+                query = urlencode({"filter[sample_id][_eq]": sample_id})
+                print(
+                    " - skipped "
+                    f"sample_id={sample_id}, "
+                    f"directus_id={collision.get('id')}, "
+                    f"qfield_project={collision.get('qfield_project')}, "
+                    f"date_created={collision.get('date_created')}, "
+                    f"date_updated={collision.get('date_updated')}, "
+                    f"url={directus_api}?{query}"
+                )
+            if len(collisions) > 20:
+                print(f" ... and {len(collisions) - 20} more existing record(s) skipped")
+
+        else:
+            print("WARNING: existing sample_id collision(s) detected in Directus. Updating those records because overwrite is enabled.")
             for collision in list(collisions.values())[:20]:
                 sample_id = collision.get("sample_id")
                 query = urlencode({"filter[sample_id][_eq]": sample_id})
@@ -219,29 +239,17 @@ def main() -> None:
                 )
             if len(collisions) > 20:
                 print(f" ... and {len(collisions) - 20} more collision(s)")
-            raise SystemExit(1)
-
-        print("WARNING: existing sample_id collision(s) detected in Directus. Updating those records because overwrite is enabled.")
-        for collision in list(collisions.values())[:20]:
-            sample_id = collision.get("sample_id")
-            query = urlencode({"filter[sample_id][_eq]": sample_id})
-            print(
-                " - "
-                f"sample_id={sample_id}, "
-                f"directus_id={collision.get('id')}, "
-                f"qfield_project={collision.get('qfield_project')}, "
-                f"date_created={collision.get('date_created')}, "
-                f"date_updated={collision.get('date_updated')}, "
-                f"url={directus_api}?{query}"
-            )
-        if len(collisions) > 20:
-            print(f" ... and {len(collisions) - 20} more collision(s)")
 
     created = 0
     updated = 0
+    skipped = 0
     for item in prepared:
         collision = collisions.get(item.sample_code)
         if collision is not None:
+            if not args.allow_existing_sample_id_overwrite:
+                skipped += 1
+                continue
+
             directus_patch = f"{directus_api}{collision['id']}"
             response_patch = session.patch(url=directus_patch, headers=headers, json=item.observation)
             if response_patch.status_code not in (200, 204):
@@ -262,7 +270,7 @@ def main() -> None:
             raise SystemExit(1)
         created += 1
 
-    print(f"Import finished. New Directus records created: {created}, updated: {updated}")
+    print(f"Import finished. New Directus records created: {created}, updated: {updated}, skipped_existing: {skipped}")
 
 
 if __name__ == "__main__":
