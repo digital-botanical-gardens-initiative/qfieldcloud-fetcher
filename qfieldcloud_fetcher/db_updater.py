@@ -3,11 +3,12 @@ import math
 import os
 import typing
 from dataclasses import dataclass
-from urllib.parse import urlencode
 
 import pandas as pd
 import requests
 from dotenv import load_dotenv
+
+from qfieldcloud_fetcher.directus_queries import iter_items
 
 load_dotenv()
 
@@ -33,10 +34,11 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Create new observations from formatted CSVs in Directus.")
     parser.add_argument("--project", default=None, help="Only process a single project folder by name.")
     parser.add_argument("--progress-every", type=int, default=100, help="Print progress every N rows.")
+    parser.add_argument("--interactive", action="store_true", help="Review collisions and confirm same-project overwrites.")
     parser.add_argument(
         "--allow-existing-sample-id-overwrite",
         action="store_true",
-        help="Update an existing Directus record when sample_id already exists. Intended for testing only.",
+        help="Overwrite uniquely matched same-project observations. With --interactive, confirmation is still required.",
     )
     return parser.parse_args()
 
@@ -75,7 +77,7 @@ def collect_observations(args: argparse.Namespace) -> list[PreparedObservation]:
 
     for root, _dirs, files in os.walk(out_csv_path):
         project = os.path.basename(root)
-        if args.project and project != args.project:
+        if args.project is not None and (project != args.project or os.path.dirname(root) != out_csv_path):
             continue
 
         for filename in files:
@@ -135,32 +137,70 @@ def collect_observations(args: argparse.Namespace) -> list[PreparedObservation]:
 
 def find_existing_sample_ids(
     session: requests.Session,
-    headers: dict[str, str],
     directus_api: str,
-    sample_codes: list[str],
-) -> dict[str, dict[str, typing.Any]]:
-    collisions: dict[str, dict[str, typing.Any]] = {}
+    sample_codes: typing.Iterable[str],
+) -> dict[str, list[dict[str, object]]]:
+    collisions: dict[str, list[dict[str, object]]] = {}
     for sample_code in sample_codes:
         params = {
             "filter[sample_id][_eq]": sample_code,
-            "fields": "id,sample_id,qfield_project,date_created,date_updated",
-            "limit": 1,
+            "fields": "id,sample_id,qfield_project,date_updated",
         }
-        response_get = session.get(url=directus_api, headers=headers, params=params)
-        if response_get.status_code != 200:
-            raise SystemExit(f"Error checking existing sample_id {sample_code}: {response_get.status_code} - {response_get.text}")
-        data = response_get.json().get("data", [])
+        data = list(iter_items(session, directus_api, params))
         if data:
-            collisions[sample_code] = data[0]
+            collisions[sample_code] = data
     return collisions
+
+
+def approved_overwrites(
+    prepared: list[PreparedObservation],
+    collisions: dict[str, list[dict[str, object]]],
+    args: argparse.Namespace,
+) -> dict[str, str | int]:
+    eligible: dict[str, str | int] = {}
+    for item in prepared:
+        rows = collisions.get(item.sample_code)
+        if not rows:
+            continue
+        same_project_count = sum(row.get("qfield_project") == item.project for row in rows)
+        for row in rows:
+            identifier = row.get("id")
+            if row.get("qfield_project") != item.project:
+                decision = "skip (different or unknown project)"
+            elif same_project_count != 1:
+                decision = "skip (multiple same-project matches)"
+            elif not isinstance(identifier, (int, str)):
+                decision = "skip (missing Directus ID)"
+            else:
+                eligible[item.sample_code] = identifier
+                decision = "eligible for overwrite"
+            print(
+                f"{item.project}/{item.filename} sample_id={item.sample_code} "
+                f"matches directus_id={identifier}, qfield_project={row.get('qfield_project')}, "
+                f"date_updated={row.get('date_updated')} — {decision}"
+            )
+
+    print(
+        f"Import preview: {len(prepared) - len(collisions)} new, "
+        f"{len(eligible)} eligible for overwrite, "
+        f"{len(collisions) - len(eligible)} existing sample IDs without a unique same-project target."
+    )
+    if args.interactive and eligible:
+        try:
+            answer = input(f"Overwrite the {len(eligible)} eligible Directus record(s) listed above? [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() in {"y", "yes"}:
+            return eligible
+    elif args.allow_existing_sample_id_overwrite:
+        return eligible
+    return {}
 
 
 def main() -> None:
     args = parse_args()
     if args.project:
         print(f"Filtering to project: {args.project}")
-    if args.allow_existing_sample_id_overwrite:
-        print("Existing sample_id overwrite enabled for this run.")
 
     prepared = collect_observations(args)
     if not prepared:
@@ -172,7 +212,7 @@ def main() -> None:
 
     # Send a POST request to the login endpoint
     directus_login = f"{directus_instance}/auth/login"
-    response = session.post(directus_login, json={"email": directus_email, "password": directus_password})
+    response = session.post(directus_login, json={"email": directus_email, "password": directus_password}, timeout=(10, 30))
 
     # Test if connection is successful
     if response.status_code != 200:
@@ -191,77 +231,55 @@ def main() -> None:
     directus_token = data["access_token"]
 
     # Construct headers with authentication token
-    headers = {
+    session.headers.update({
         "Authorization": f"Bearer {directus_token}",
         "Content-Type": "application/json",
-    }
+    })
 
     collisions = find_existing_sample_ids(
         session=session,
-        headers=headers,
         directus_api=directus_api,
-        sample_codes=[item.sample_code for item in prepared],
+        sample_codes=(item.sample_code for item in prepared),
     )
-    if collisions:
-        if not args.allow_existing_sample_id_overwrite:
-            print(
-                "Existing sample_id(s) detected in Directus. "
-                f"Skipping {len(collisions)} existing record(s) and creating only new observations."
-            )
-            for collision in list(collisions.values())[:20]:
-                sample_id = collision.get("sample_id")
-                query = urlencode({"filter[sample_id][_eq]": sample_id})
-                print(
-                    " - skipped "
-                    f"sample_id={sample_id}, "
-                    f"directus_id={collision.get('id')}, "
-                    f"qfield_project={collision.get('qfield_project')}, "
-                    f"date_created={collision.get('date_created')}, "
-                    f"date_updated={collision.get('date_updated')}, "
-                    f"url={directus_api}?{query}"
-                )
-            if len(collisions) > 20:
-                print(f" ... and {len(collisions) - 20} more existing record(s) skipped")
-
-        else:
-            print("WARNING: existing sample_id collision(s) detected in Directus. Updating those records because overwrite is enabled.")
-            for collision in list(collisions.values())[:20]:
-                sample_id = collision.get("sample_id")
-                query = urlencode({"filter[sample_id][_eq]": sample_id})
-                print(
-                    " - "
-                    f"sample_id={sample_id}, "
-                    f"directus_id={collision.get('id')}, "
-                    f"qfield_project={collision.get('qfield_project')}, "
-                    f"date_created={collision.get('date_created')}, "
-                    f"date_updated={collision.get('date_updated')}, "
-                    f"url={directus_api}?{query}"
-                )
-            if len(collisions) > 20:
-                print(f" ... and {len(collisions) - 20} more collision(s)")
+    overwrite_ids = approved_overwrites(prepared, collisions, args)
 
     created = 0
     updated = 0
     skipped = 0
+    unconfirmed = 0
     for item in prepared:
-        collision = collisions.get(item.sample_code)
-        if collision is not None:
-            if not args.allow_existing_sample_id_overwrite:
+        if item.sample_code in collisions:
+            if item.sample_code not in overwrite_ids:
                 skipped += 1
                 continue
 
-            directus_patch = f"{directus_api}{collision['id']}"
-            response_patch = session.patch(url=directus_patch, headers=headers, json=item.observation)
+            target = {
+                "id": {"_eq": overwrite_ids[item.sample_code]},
+                "sample_id": {"_eq": item.sample_code},
+                "qfield_project": {"_eq": item.project},
+            }
+            response_patch = session.patch(
+                url=directus_api,
+                params={"fields": "id"},
+                json={"query": {"filter": target}, "data": item.observation},
+                timeout=(10, 120),
+            )
             if response_patch.status_code not in (200, 204):
                 print(
                     f"Error patching observation with id {item.sample_code}, project {item.project}, file {item.filename}: "
                     f"{response_patch.status_code} - {response_patch.text}"
                 )
                 raise SystemExit(1)
-            updated += 1
+            if response_patch.status_code == 204:
+                unconfirmed += 1
+            elif response_patch.json()["data"]:
+                updated += 1
+            else:
+                skipped += 1
+                print(f"Skipped {item.project}/{item.sample_code} because the approved record no longer matches.")
             continue
 
-        response_post = session.post(url=directus_api, headers=headers, json=item.observation)
+        response_post = session.post(url=directus_api, json=item.observation, timeout=(10, 120))
         if response_post.status_code not in (200, 201):
             print(
                 f"Error posting observation with id {item.sample_code}, project {item.project}, file {item.filename}: "
@@ -271,6 +289,8 @@ def main() -> None:
         created += 1
 
     print(f"Import finished. New Directus records created: {created}, updated: {updated}, skipped_existing: {skipped}")
+    if unconfirmed:
+        print(f"Directus accepted {unconfirmed} update request(s) without reporting which records matched.")
 
 
 if __name__ == "__main__":

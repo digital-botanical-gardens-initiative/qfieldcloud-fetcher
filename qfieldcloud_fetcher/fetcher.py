@@ -4,11 +4,14 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import time
+from collections import Counter
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict, Optional, Tuple
 
 import requests
@@ -17,7 +20,7 @@ from urllib3.util.retry import Retry
 from dotenv import load_dotenv
 from qfieldcloud_sdk import sdk  # type: ignore[import-untyped]
 
-from qfieldcloud_fetcher.fs_utils import require_directory_access, require_replaceable_tree
+from qfieldcloud_fetcher.fs_utils import nearest_existing_parent, require_directory_access, require_replaceable_tree
 
 PLAIN_MD5_HEX_LEN = 32
 
@@ -39,6 +42,10 @@ def parse_args():
         "--state-file",
         default=None,
         help="Path to JSON state file (defaults to DATA_PATH/state.json).",
+    )
+    p.add_argument(
+        "--summary-file",
+        help="Also write this run's fetch summary to this path.",
     )
     p.add_argument(
         "--project",
@@ -90,11 +97,12 @@ def save_state(state: Dict[str, Any], path: str) -> None:
 
 
 def atomic_write_text(path: str, content: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(content)
-    os.replace(tmp, path)
+    directory = Path(path).parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=directory) as staging:
+        staged_file = Path(staging) / "content"
+        staged_file.write_text(content, encoding="utf-8")
+        os.replace(staged_file, path)
 
 
 # ---------------------------
@@ -159,7 +167,14 @@ def download_with_retries(
 
     for attempt in range(1, max_attempts + 1):
         try:
-            resume_from = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
+            try:
+                partial = os.lstat(tmp_path)
+            except FileNotFoundError:
+                resume_from = 0
+            else:
+                if not stat.S_ISREG(partial.st_mode) or partial.st_nlink != 1:
+                    raise SystemExit(f"Unsafe partial download file {tmp_path!r}")
+                resume_from = partial.st_size
             tried_fresh = False
 
             while True:
@@ -383,17 +398,31 @@ def main():
     marker_path = os.path.join(data_path, ".qfc_changed")
     summary_path = os.path.join(data_path, "last_fetch_summary.json")
 
-    def write_no_changes_summary(projects_selected: list[str] | None = None, downloaded_files: int = 0) -> None:
-        with suppress(FileNotFoundError):
-            os.remove(marker_path)
+    def write_summary(
+        projects_selected: list[str] | None = None,
+        *,
+        had_changes: bool = False,
+        downloaded_files: int = 0,
+        manifest: str | None = None,
+    ) -> None:
         summary = {
             "mode": args.mode,
-            "had_changes": False,
+            "had_changes": had_changes,
             "projects_selected": projects_selected or [],
             "downloaded_files": downloaded_files,
         }
-        with open(summary_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
+        if manifest is not None:
+            summary["manifest"] = manifest
+        content = json.dumps(summary, indent=2)
+        atomic_write_text(summary_path, content)
+        if args.summary_file and os.path.abspath(args.summary_file) != os.path.abspath(summary_path):
+            atomic_write_text(args.summary_file, content)
+
+        if had_changes:
+            atomic_write_text(marker_path, "changed\n")
+        elif not args.dry_run:
+            with suppress(FileNotFoundError):
+                os.remove(marker_path)
 
     state_path = args.state_file or os.path.join(data_path, "state.json")
     state = load_state(state_path)
@@ -465,13 +494,16 @@ def main():
     # Show preview always (useful in logs)
     print_preview(preview, state.get("last_pull"))
 
+    def select_exact(name: str) -> list[str]:
+        matches = [project_id for project_id, project_name in proj_id_to_name.items() if project_name == name]
+        if not matches:
+            raise SystemExit(f"Error: No project found with name {name!r}")
+        return matches
+
     # Compute default selection (non-interactive path)
     def default_selection() -> list[str]:
-        if args.project:
-            for pid, name in proj_id_to_name.items():
-                if name == args.project:
-                    return [pid]
-            raise SystemExit(f"Error: No project found with name '{args.project}'")
+        if args.project is not None:
+            return select_exact(args.project)
         if args.mode == "all" or not state_files:
             return list(gpkg_urls_by_project.keys())
         return [pid for pid, info in preview.items() if info["changed"]]
@@ -489,7 +521,7 @@ def main():
 
         if choice == "n":
             print("No action selected. Exiting.")
-            write_no_changes_summary()
+            write_summary()
             return
 
         elif choice == "l":
@@ -499,7 +531,7 @@ def main():
             projects_to_fetch = [pid for pid, info in preview.items() if info["changed"]]
             if not projects_to_fetch:
                 print("No changed projects. Nothing to do.")
-                write_no_changes_summary()
+                write_summary()
                 return
 
         elif choice == "s":
@@ -511,29 +543,53 @@ def main():
                 for token in sel.replace(" ", "").split(","):
                     if token.isdigit() and (pid := idx_map.get(int(token))):
                         picks.append(pid)
-            projects_to_fetch = picks
+            projects_to_fetch = list(dict.fromkeys(picks))
             if not projects_to_fetch:
                 print("No valid selection. Exiting.")
-                write_no_changes_summary()
+                write_summary()
                 return
 
         elif choice == "p":
-            name = input("Exact project name: ").strip()
-            match_pid = None
-            for pid, n in proj_id_to_name.items():
-                if n == name:
-                    match_pid = pid
-                    break
-            if not match_pid:
-                raise SystemExit(f"Error: No project found with name '{name}'")
-            projects_to_fetch = [match_pid]
+            projects_to_fetch = select_exact(input("Exact project name: "))
 
         else:
             print("Unrecognized choice. Exiting.")
-            write_no_changes_summary()
+            write_summary()
             return
     else:
         projects_to_fetch = default_selection()
+
+    def validate_directory(parent: Path, name: str, name_limit: int, purpose: str, *, retained: bool = True) -> None:
+        if (
+            not name.strip()
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or not name.isprintable()
+            or 0 < name_limit < len(os.fsencode(name))
+        ):
+            raise SystemExit(f"Invalid {purpose} directory name {name!r}")
+        directory = parent / name
+        if retained and directory.is_symlink():
+            raise SystemExit(f"The {purpose} directory {directory} is a symbolic link")
+        if retained and directory.exists() and not directory.is_dir():
+            raise SystemExit(f"The {purpose} path {directory} is not a directory")
+
+    name_counts = Counter(proj_id_to_name.values())
+    package_root = Path(in_gpkg_path)
+    picture_root = Path(in_jpg_path)
+    package_name_limit = os.pathconf(nearest_existing_parent(package_root), "PC_NAME_MAX")
+    picture_name_limit = os.pathconf(nearest_existing_parent(picture_root), "PC_NAME_MAX")
+    for project_id in projects_to_fetch:
+        name = proj_id_to_name[project_id]
+        if name_counts[name] > 1:
+            raise SystemExit(f"Ambiguous project name {name!r} belongs to multiple cloud projects")
+        validate_directory(package_root, name, package_name_limit, "project")
+        validate_directory(picture_root, name, picture_name_limit, "project")
+        for layer_name in jpg_urls_by_project[project_id]:
+            validate_directory(
+                picture_root / name, layer_name, picture_name_limit, "photo layer", retained=not args.clean_pictures
+            )
 
     # Show the plan that will be executed
     if projects_to_fetch:
@@ -547,8 +603,23 @@ def main():
 
     if args.dry_run:
         print("\n--dry-run: exiting before any download.")
-        write_no_changes_summary(projects_selected=[preview[pid]["name"] for pid in projects_to_fetch])
+        write_summary([preview[pid]["name"] for pid in projects_to_fetch])
         return
+
+    if not projects_to_fetch:
+        print("No project selected/changed. Nothing to fetch.")
+        state["last_pull"] = utcnow_iso()
+        save_state(state, state_path)
+        write_summary()
+        return
+
+    # Replacing a project invalidates its saved checksums even if the fetch is interrupted.
+    previous_count = len(state_files)
+    for project_id in projects_to_fetch:
+        for previous_url in prev_gpkg_by_project.get(project_id, {}):
+            del state_files[previous_url]
+    if len(state_files) != previous_count:
+        save_state(state, state_path)
 
     # Prepare base dirs (do not wipe pictures root by default)
     os.makedirs(in_gpkg_path, exist_ok=True)
@@ -581,34 +652,17 @@ def main():
             )
         os.makedirs(jpg_dir, exist_ok=True)
 
-    if not projects_to_fetch:
-        print("No project selected/changed. Nothing to fetch.")
-        new_state_files: Dict[str, Dict[str, Any]] = {}
-        for pid, urls in gpkg_urls_by_project.items():
-            for u in urls:
-                md5 = gpkg_md5_by_url.get(u)
-                if md5:
-                    new_state_files[u] = {"md5": md5}
-        state["files"] = new_state_files
-        state["last_pull"] = utcnow_iso()
-        save_state(state, state_path)
-        write_no_changes_summary()
-        return
-
     print("Projects to fetch:", ", ".join(f"{proj_id_to_name[pid]}({pid})" for pid in projects_to_fetch))
 
     # Download selected projects fully
     all_ok = True
     downloaded_files = 0
-    new_state_files: Dict[str, Dict[str, Any]] = {}
     manifest = manifest_path_for(args, data_path)
 
     for pid in projects_to_fetch:
         pname = proj_id_to_name[pid]
         gpkg_dir = os.path.join(in_gpkg_path, pname)
         jpg_base = os.path.join(in_jpg_path, pname)
-        os.makedirs(gpkg_dir, exist_ok=True)
-        os.makedirs(jpg_base, exist_ok=True)
 
         # GPKGs
         for file_url in gpkg_urls_by_project.get(pid, []):
@@ -619,7 +673,7 @@ def main():
             ok = download_with_retries(file_url, dest, auth_header, remote_md5, remote_size)
             if ok:
                 downloaded_files += 1
-                new_state_files[file_url] = {"md5": (remote_md5 or file_md5(dest)), "downloaded_at": utcnow_iso()}
+                state_files[file_url] = {"md5": (remote_md5 or file_md5(dest)), "downloaded_at": utcnow_iso()}
             else:
                 all_ok = False
 
@@ -658,41 +712,20 @@ def main():
                 else:
                     all_ok = False
 
-    # Update state to current snapshot (GPKGs only)
-    for pid, urls in gpkg_urls_by_project.items():
-        for u in urls:
-            md5 = gpkg_md5_by_url.get(u)
-            if md5:
-                new_state_files.setdefault(u, {"md5": md5})
+    if all_ok:
+        state["files"] = state_files
+        state["last_pull"] = utcnow_iso()
+        save_state(state, state_path)
 
-    state["files"] = new_state_files
-    state["last_pull"] = utcnow_iso()
-    save_state(state, state_path)
-
-    # Write summary + marker
-    had_changes = bool(projects_to_fetch) and all_ok
-    summary = {
-        "mode": args.mode,
-        "had_changes": had_changes,
-        "projects_selected": [proj_id_to_name[p] for p in projects_to_fetch],
-        "downloaded_files": downloaded_files,
-        "manifest": manifest,
-    }
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
-
-    if had_changes:
-        atomic_write_text(marker_path, "changed\n")
-    else:
-        with suppress(FileNotFoundError):
-            os.remove(marker_path)
+    selected_names = [proj_id_to_name[project_id] for project_id in projects_to_fetch]
+    write_summary(selected_names, had_changes=all_ok, downloaded_files=downloaded_files, manifest=manifest)
 
     if not all_ok:
         print("Some downloads failed — not triggering downstream pipeline.")
         sys.exit(1)
 
-    print(f"Done. Mode={args.mode}. Refreshed projects: {', '.join(summary['projects_selected'])}")
-    print(f"Summary: {summary_path}  Marker: {marker_path}")
+    print(f"Done. Mode={args.mode}. Refreshed projects: {', '.join(selected_names)}")
+    print(f"Summary: {args.summary_file or summary_path}  Marker: {marker_path}")
     print(f"Queued remote deletions manifest: {manifest} (final cleanup happens in pictures_finalize.py)")
 
 if __name__ == "__main__":

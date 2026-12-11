@@ -37,12 +37,11 @@ flowchart TD
 
     Meta[pictures_metadata_editor.py<br/>Add metadata, copy import-ready JPGs]
     Inat[DATA_PATH/inat_pictures/<br/>&lt;sample_id&gt;/ or wild/&lt;sample_id&gt;/]
-    NCImages[NEXTCLOUD_FOLDER/pictures/&lt;sample_id&gt;/<br/>processed JPGs]
+    NCImages[NEXTCLOUD_FOLDER/pictures/&lt;project&gt;/&lt;layer&gt;/<br/>processed JPGs]
     ProcessedOK[DATA_PATH/processed_ok.json<br/>records images safe for cleanup]
 
     Final[pictures_finalizer.py<br/>Optional cleanup only]
     RemoteDelete[QFieldCloud DCIM JPG deleted<br/>only if enabled]
-    RawDelete[NextCloud raw JPG deleted<br/>only if enabled and processed]
 
     QFC --> Fetcher
     Fetcher --> LocalGPKG
@@ -66,7 +65,6 @@ flowchart TD
     ProcessedOK --> Final
     NCRaw --> Final
     Final --> RemoteDelete
-    Final --> RawDelete
 ```
 
 ## Important Paths
@@ -77,7 +75,6 @@ These paths come from `.env`:
 DATA_PATH=/media/data/qfieldcloud_data/data
 NEXTCLOUD_FOLDER=/media/data/nextcloud_data/emi/files/output
 LOGS_PATH=/media/data/qfieldcloud_data/logs
-PIPELINE_PROJECT=manaslu
 ```
 
 Project-specific staging paths:
@@ -98,7 +95,7 @@ NextCloud output paths:
 ```text
 NEXTCLOUD_FOLDER/pictures_raw/<project>/<layer>/
 NEXTCLOUD_FOLDER/observations/<project>/
-NEXTCLOUD_FOLDER/pictures/<sample_id>/
+NEXTCLOUD_FOLDER/pictures/<project>/<layer>/
 ```
 
 State and control files:
@@ -126,7 +123,7 @@ DATA_PATH/.last_finalize
 | Rename photos | `pictures_renamer.py` | `in/pictures` | `renamed_pictures` | none |
 | Resize photos | `pictures_resizer.py` | `renamed_pictures` | `renamed_compressed_pictures` | none |
 | Add metadata | `pictures_metadata_editor.py` | compressed JPGs + formatted CSV | `inat_pictures`, NextCloud processed photos, `processed_ok.json` | NextCloud filesystem write |
-| Optional cleanup | `pictures_finalizer.py` | manifest + `processed_ok.json` | remote JPG deletion, raw JPG deletion | QFieldCloud delete, NextCloud raw delete |
+| Optional cleanup | `pictures_finalizer.py` | manifest + `processed_ok.json` + operator approval | eligible remote JPG deletion, raw backup retained | QFieldCloud delete |
 
 ## Normal Commands
 
@@ -135,6 +132,8 @@ Run the full pipeline:
 ```bash
 ./qfieldcloud_fetcher/launcher.sh
 ```
+
+Select the projects at the terminal. Every downstream stage receives one selected project at a time. Directus asks before overwriting eligible existing observations. Remote deletion requires a separate confirmation and leaves staged raw copies in Nextcloud. For an unattended preview, use `./qfieldcloud_fetcher/launcher.sh --dry-run`.
 
 Fetch one project only:
 
@@ -160,7 +159,7 @@ poetry run python3 qfieldcloud_fetcher/pictures_finalizer.py --project manaslu
 Delete only remote QFieldCloud JPGs that were already processed:
 
 ```bash
-poetry run python3 qfieldcloud_fetcher/pictures_finalizer.py --project manaslu --enable-remote-delete
+poetry run python3 qfieldcloud_fetcher/pictures_finalizer.py --project manaslu --interactive --keep-raw
 ```
 
 Force remote deletion for queued JPGs, even if local processed/raw checks are not satisfied:
@@ -169,8 +168,7 @@ Force remote deletion for queued JPGs, even if local processed/raw checks are no
 poetry run python3 qfieldcloud_fetcher/pictures_finalizer.py --project manaslu --force-remote-delete
 ```
 
-Use force mode carefully. Normal mode is safer because it only deletes remote JPGs when the pipeline recorded them as processed.
-The staged raw backup in `NEXTCLOUD_FOLDER/pictures_raw/` is removed after successful QFieldCloud deletion. Use `--keep-raw` only if you explicitly want to keep that extra backup copy.
+The standalone `--force-remote-delete` option still requires a final picture and can bypass the raw-copy check. With standalone deletion commands, include `--keep-raw` to preserve staged raw copies.
 
 ## Manaslu Example
 
