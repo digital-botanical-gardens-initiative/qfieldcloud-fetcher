@@ -32,7 +32,7 @@ def final_picture_exists(processed_entry, nextcloud_root, project, layer):
     if not isinstance(processed_entry, dict):
         return False, None
 
-    final_root = Path(nextcloud_root) / "pictures"
+    final_root = Path(nextcloud_root) / "pictures" / project / layer
     candidates = []
     final_path = processed_entry.get("final_path")
     if final_path:
@@ -40,7 +40,7 @@ def final_picture_exists(processed_entry, nextcloud_root, project, layer):
 
     final_name = processed_entry.get("final_name")
     if final_name:
-        candidates.append(final_root / project / layer / final_name)
+        candidates.append(final_root / final_name)
 
     seen = set()
     for candidate in candidates:
@@ -62,6 +62,7 @@ def final_picture_exists(processed_entry, nextcloud_root, project, layer):
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Finalize remote deletes and raw cleanup.")
     parser.add_argument("--project", default=None, help="Only process a single project by name.")
+    parser.add_argument("--interactive", action="store_true", help="Ask before deleting queued photos for the selected project.")
     parser.add_argument(
         "--enable-remote-delete",
         action="store_true",
@@ -77,7 +78,10 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Delete QFieldCloud remote pictures but leave staged raw copies in NextCloud.",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.interactive and (not args.project or args.force_remote_delete or args.enable_remote_delete):
+        parser.error("--interactive requires --project and a fresh deletion decision")
+    return args
 
 
 def main():
@@ -91,14 +95,8 @@ def main():
     password = os.getenv("QFIELDCLOUD_PASSWORD")
     data_path = os.getenv("DATA_PATH")
     nextcloud_root = os.getenv("NEXTCLOUD_FOLDER")
-    enable_env = os.getenv("ENABLE_REMOTE_DELETE", "").strip().lower() in {"1", "true", "yes", "on"}
-    force_env = os.getenv("FORCE_REMOTE_DELETE", "").strip().lower() in {"1", "true", "yes", "on"}
-    remote_delete_enabled = bool(args.enable_remote_delete or args.force_remote_delete or enable_env or force_env)
-    force_remote = bool(args.force_remote_delete or force_env)
-    if remote_delete_enabled:
-        print("Remote delete enabled (ENABLE_REMOTE_DELETE/--enable-remote-delete).")
-    if force_remote:
-        print("Force remote delete enabled (FORCE_REMOTE_DELETE/--force-remote-delete).")
+    remote_delete_enabled = args.enable_remote_delete or args.force_remote_delete
+    force_remote = args.force_remote_delete
     if not all([instance, username, password, data_path, nextcloud_root]):
         raise SystemExit("Missing env vars: QFIELDCLOUD_INSTANCE, QFIELDCLOUD_USERNAME, QFIELDCLOUD_PASSWORD, DATA_PATH, NEXTCLOUD_FOLDER")
 
@@ -107,6 +105,18 @@ def main():
 
     manifest = load_json(manifest_path, [])
     processed_ok = load_json(processed_ok_path, {})
+
+    if args.interactive:
+        pending = sum(entry.get("project_name") == args.project for entry in manifest)
+        if not pending:
+            print(f"No photos queued for {args.project}.")
+            return
+        raw_action = "Keep staged raw copies." if args.keep_raw else "Also remove their staged raw copies."
+        try:
+            answer = input(f"{args.project} has {pending} queued photos, including earlier runs. Delete eligible originals from QFieldCloud? {raw_action} [y/N] ")
+        except EOFError:
+            answer = ""
+        remote_delete_enabled = answer.strip().lower() in {"y", "yes"}
 
     if not remote_delete_enabled:
         pending = 0
@@ -134,12 +144,21 @@ def main():
         remote_name = e.get("remote_name")  # DCIM/layer/IMG_123.jpg
         if args.project and proj_name != args.project:
             keep.append(e); skipped_other += 1; continue
+        # The SDK accepts glob patterns. A queued filename must identify one literal photo.
+        if (not isinstance(remote_name, str) or not remote_name.startswith("DCIM/")
+                or not remote_name.lower().endswith(".jpg") or any(character in remote_name for character in "*?[]\\")
+                or any(part in {"", ".", ".."} for part in remote_name.split("/"))):
+            print(f"Skipping unsafe remote photo name in {proj_name}.")
+            keep.append(e)
+            kept += 1
+            continue
 
-        try:
-            after = remote_name.split("DCIM/", 1)[1]
-            layer, original = after.split("/", 1)
-        except Exception:
-            layer, original = ("unknown", "unknown")
+        relative = remote_name.removeprefix("DCIM/")
+        layer, separator, original = relative.partition("/")
+        if separator:
+            original = original.replace("/", "_")
+        else:
+            layer, original = "unknown", relative
 
         # Conditions to allow cleanup:
         # 1) processed_ok says this original is fully processed
@@ -158,10 +177,10 @@ def main():
             )
             keep.append(e); kept += 1; continue
 
-        # 3) raw copy exists (we will remove it now)
+        # A regular staged file is required for normal cleanup.
         raw_path = Path(nextcloud_root) / "pictures_raw" / proj_name / layer / original
         try:
-            raw_exists = raw_path.exists()
+            raw_exists = raw_path.is_file()
         except PermissionError as ex:
             if force_remote:
                 raw_exists = False
@@ -172,7 +191,12 @@ def main():
 
         if final_exists and ((is_processed and raw_exists) or force_remote):
             try:
-                client.delete_files(project_id=proj_id, glob_patterns=[remote_name])
+                result = client.delete_files(project_id=proj_id, glob_patterns=[remote_name], throw_on_error=True)
+                if not result.get(remote_name):
+                    print(f"No matching remote photo for {remote_name}. Keeping the entry pending.")
+                    keep.append(e)
+                    kept += 1
+                    continue
                 deleted_remote += 1
             except Exception as ex:
                 print(f"Warning: remote delete failed for {remote_name} in project {proj_id}: {ex}")

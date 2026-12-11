@@ -9,6 +9,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from dotenv import load_dotenv
 
+from qfieldcloud_fetcher.directus_queries import iter_items
+
 
 def make_session() -> requests.Session:
     s = requests.Session()
@@ -26,13 +28,6 @@ def make_session() -> requests.Session:
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s
-
-
-def api_get(session: requests.Session, url: str, params: Optional[dict] = None) -> dict:
-    r = session.get(url, params=params, timeout=(10, 60))
-    if r.status_code != 200:
-        raise RuntimeError(f"GET {url} failed: {r.status_code} {r.text[:500]}")
-    return r.json()
 
 
 def api_patch(session: requests.Session, url: str, json_body: Any) -> dict:
@@ -55,12 +50,12 @@ def main(argv: List[str]) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview updates without applying them.")
     parser.add_argument("--summary-file", default=None, help="Path to write a JSON summary.")
     parser.add_argument("--batch-size", type=int, default=100, help="Batch size for API updates and lookups.")
-    parser.add_argument("--project", default=None, help="Ignored (not applicable for linking).")
+    parser.add_argument("--project", default=None, help="Link only unambiguous Field_Data matches belonging to this project.")
     args = parser.parse_args(argv)
 
     load_dotenv()
-    if args.project:
-        print(f"Ignoring --project={args.project} (linking is not project-scoped)")
+    if args.project is not None:
+        print(f"Linking only observations from project {args.project!r}")
 
     base = os.getenv("DIRECTUS_INSTANCE")  # e.g. https://emi-collection.unifr.ch/directus
     email = os.getenv("DIRECTUS_USERNAME")
@@ -98,30 +93,13 @@ def main(argv: List[str]) -> int:
         "filter[field_data][_null]": "true",
         # expand the related container to get its id and container_id in one query
         "fields": "id,sample_container.id,sample_container.container_id",
-        "limit": -1,
     }
-    dried_rows = api_get(session, dried_url, params=dried_params).get("data", [])
-
-    pending_total = len(dried_rows)
-    if pending_total == 0:
-        print("Nothing to link: no Dried_Samples_Data with field_data == null")
-        _write_summary(summary_path, {
-            "ok": True,
-            "dry_run": args.dry_run,
-            "pending": 0,
-            "prepared_updates": 0,
-            "applied_updates": 0,
-            "skipped_obs": 0,
-            "unmatched": 0,
-        })
-        return 0
-
-    # Build target list
-    sample_codes: List[str] = []
+    pending_total = 0
     dried_targets: List[Tuple[int, str]] = []  # (dried_id, sample_code)
     skipped_obs = 0
 
-    for row in dried_rows:
+    for row in iter_items(session, dried_url, dried_params):
+        pending_total += 1
         dried_id = row.get("id")
         container = row.get("sample_container") or {}
         sample_code = container.get("container_id")
@@ -130,11 +108,13 @@ def main(argv: List[str]) -> int:
         if isinstance(sample_code, str) and sample_code.startswith("obs_"):
             skipped_obs += 1
             continue
-        sample_codes.append(str(sample_code))
         dried_targets.append((int(dried_id), str(sample_code)))
 
     if not dried_targets:
-        print("Nothing to link after filtering (e.g., only obs_* present).")
+        if pending_total:
+            print("Nothing to link after filtering (e.g., only obs_* present).")
+        else:
+            print("Nothing to link: no Dried_Samples_Data with field_data == null")
         _write_summary(summary_path, {
             "ok": True,
             "dry_run": args.dry_run,
@@ -146,23 +126,27 @@ def main(argv: List[str]) -> int:
         })
         return 0
 
-    # --- 2) Resolve Field_Data IDs for those sample_ids (batched) ---
-    field_map: Dict[str, int] = {}
+    # Dried samples carry only a code, so check for duplicates across all projects.
+    field_map: Dict[str, Optional[int]] = {}
     field_url = f"{items}/Field_Data"
-    unique_codes = sorted(set(sample_codes))
+    unique_codes = sorted({code for _, code in dried_targets})
 
     for batch in chunked(unique_codes, args.batch_size):
         params = {
             "filter[sample_id][_in]": ",".join(batch),
-            "fields": "id,sample_id",
-            "limit": -1,
+            "fields": "id,sample_id,qfield_project",
         }
-        data = api_get(session, field_url, params=params).get("data", [])
-        for rec in data:
-            sid = rec.get("sample_id")
-            fid = rec.get("id")
-            if sid is not None and fid is not None:
-                field_map[str(sid)] = int(fid)
+        for record in iter_items(session, field_url, params):
+            if record.get("sample_id") is None:
+                continue
+            sample_code = str(record["sample_id"])
+            if sample_code in field_map:
+                field_map[sample_code] = None
+                print(f"Skipping ambiguous sample_id={sample_code} with multiple Field_Data matches.")
+            elif args.project is not None and record.get("qfield_project") != args.project:
+                field_map[sample_code] = None
+            else:
+                field_map[sample_code] = int(record["id"])
 
     # --- 3) Build updates for dried rows with a matching Field_Data ID ---
     updates = []

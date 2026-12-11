@@ -40,17 +40,7 @@ vim .env
 poetry install
 ```
 
-Then activate the environment:
-
-```bash
-poetry shell
-```
-
-and run the `main.py` script:
-
-```bash
-python main.py
-```
+The launcher uses the Poetry executable configured in `.env`. It also requires Bash, `jq` and `flock`.
 
 If you do not have poetry, you can install it with the command:
 
@@ -58,9 +48,9 @@ If you do not have poetry, you can install it with the command:
 pipx install poetry
 ```
 
-### 4. Run launcher.sh script in cronjob:
+### 4. Grant Nextcloud folder access
 
-- Add the user that will run the cronjob to NextCloud data group (Permits it to access NextCloud data folder):
+- Give the account running the launcher access to the Nextcloud data folder:
 
 ```sh
 sudo usermod -aG www-data your_user
@@ -74,43 +64,17 @@ sudo usermod -aG www-data your_user
 sudo chmod -R g+w /path/to/your/newly/created/folder
 ```
 
-- Open cronjobs file:
+## Run the pipeline
 
 ```sh
-crontab -e
+./qfieldcloud_fetcher/launcher.sh
 ```
 
-- Add cronjob:
+Choose projects in the terminal. For Macedonia alone, enter `P`, then `macedonia`. Each selected project goes through its own CSV staging, Directus import and picture processing. The terminal shows the project and step number. Set `NO_COLOR=1` for plain output.
 
-For example to run the fetcher every 2 hours:
+Directus checks incoming sample IDs and asks before overwriting eligible existing records. Press Enter to keep existing records and import new ones. The final photo step asks separately before deleting eligible originals from QFieldCloud. Press Enter to keep them. The launcher keeps the Nextcloud raw copies either way.
 
-```sh
-0 */2 * * * /path/to/fetcher/launcher.sh
-```
-
-## Fetcher default mode
-
-By default the launcher runs the fetcher in interactive mode so you can choose projects before downloading.
-You can change this by setting `FETCHER_DEFAULT_MODE` in your `.env`:
-
-```sh
-# .env
-FETCHER_DEFAULT_MODE=interactive  # or: dry-run
-```
-
-When set to `dry-run`, the launcher will show the plan and exit before downloading.
-
-## Pipeline project filter
-
-If you want the downstream steps (CSV generation, Directus updates, picture processing, etc.) to run
-only for a single project, set `PIPELINE_PROJECT` in your `.env`:
-
-```sh
-# .env
-PIPELINE_PROJECT=jbb
-```
-
-The launcher will pass `--project jbb` to all downstream scripts.
+For an unattended preview, including from cron, use `./qfieldcloud_fetcher/launcher.sh --dry-run`. It reports the proposed projects without downloading files or running the import. Find the run output in `LOGS_PATH/pipeline_latest.log`.
 
 ## Fetcher usage (CLI)
 
