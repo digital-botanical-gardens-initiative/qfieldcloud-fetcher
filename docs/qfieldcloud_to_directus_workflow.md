@@ -133,7 +133,7 @@ Run the full pipeline:
 ./qfieldcloud_fetcher/launcher.sh
 ```
 
-Select the projects at the terminal. Every downstream stage receives one selected project at a time. Directus asks before overwriting eligible existing observations. Remote deletion requires a separate confirmation and leaves staged raw copies in Nextcloud. For an unattended preview, use `./qfieldcloud_fetcher/launcher.sh --dry-run`.
+Select the projects at the terminal. Every downstream stage receives one selected project at a time. For existing observations whose QField values differ from Directus, the import lists each changed field and asks before overwriting that data in Directus. Remote deletion requires a separate confirmation and leaves staged raw copies in Nextcloud. For an unattended preview, use `./qfieldcloud_fetcher/launcher.sh --dry-run`.
 
 Fetch one project only:
 

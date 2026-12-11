@@ -1,8 +1,10 @@
 import argparse
 import math
 import os
+import struct
 import typing
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 import requests
@@ -27,7 +29,14 @@ class PreparedObservation:
     sample_code: str
     project: str
     filename: str
-    observation: dict[str, typing.Any]
+    observation: dict[str, object]
+
+
+@dataclass
+class Overwrite:
+    identifier: str | int
+    changes: dict[str, tuple[object, object]]
+    """Each changed field with its stored Directus value and the QField value replacing it."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -43,14 +52,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def sanitize_value(value: typing.Any) -> typing.Any:
+def sanitize_value(value: object) -> object:
     if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         return None if math.isnan(value) else float(value)
     return value
 
 
-def build_observation(obs: dict[str, typing.Any], project: str) -> dict[str, typing.Any]:
-    observation: dict[str, typing.Any] = {}
+def build_observation(obs: dict[str, object], project: str) -> dict[str, object]:
+    observation: dict[str, object] = {}
     for column, value in obs.items():
         clean_column = column.replace(".", "_").replace("(", "").replace(")", "")
         if column == "geometry":
@@ -144,7 +153,7 @@ def find_existing_sample_ids(
     for sample_code in sample_codes:
         params = {
             "filter[sample_id][_eq]": sample_code,
-            "fields": "id,sample_id,qfield_project,date_updated",
+            "fields": "*",
         }
         data = list(iter_items(session, directus_api, params))
         if data:
@@ -152,12 +161,102 @@ def find_existing_sample_ids(
     return collisions
 
 
+def field_data_types(session: requests.Session, fields_api: str) -> dict[str, str | None]:
+    """Map each field of a Directus collection to its database column type, such as `real` or `bigint`."""
+    response = session.get(fields_api, timeout=(10, 60))
+    if response.status_code != 200:
+        print(f"Reading the Directus field types failed: {response.status_code} - {response.text[:500]}")
+        raise SystemExit(1)
+    return {field["field"]: (field.get("schema") or {}).get("data_type") for field in response.json()["data"]}
+
+
+def _float32(value: int | float | str) -> float:
+    return float(struct.unpack("f", struct.pack("f", float(value)))[0])
+
+
+def _same_coordinates(stored: object, incoming: object) -> bool:
+    if isinstance(stored, list) and isinstance(incoming, list):
+        return len(stored) == len(incoming) and all(map(_same_coordinates, stored, incoming))
+    # PostGIS can return a coordinate one binary digit away from the double it stored.
+    return (
+        isinstance(stored, (int, float))
+        and isinstance(incoming, (int, float))
+        and math.isclose(stored, incoming, rel_tol=1e-12)
+    )
+
+
+def same_stored_value(data_type: str | None, stored: object, incoming: object) -> bool:
+    """Tell whether writing `incoming` leaves the value Directus returned as `stored` unchanged."""
+    if stored == incoming:
+        return True
+    if isinstance(stored, dict) and isinstance(incoming, dict):
+        return stored.get("type") == incoming.get("type") and _same_coordinates(
+            stored.get("coordinates"), incoming.get("coordinates")
+        )
+    if (
+        isinstance(incoming, bool)
+        or not isinstance(incoming, (int, float))
+        or not isinstance(stored, (int, float, str))
+    ):
+        return False
+    try:
+        # A `real` column keeps a single-precision float, and Directus returns `bigint` and `numeric` as text.
+        if data_type == "real":
+            return _float32(stored) == _float32(incoming)
+        return Decimal(str(stored)) == Decimal(str(incoming))
+    except (ValueError, OverflowError, InvalidOperation):
+        return False
+
+
+def changed_fields(
+    observation: dict[str, object],
+    record: dict[str, object],
+    data_types: dict[str, str | None],
+) -> dict[str, tuple[object, object]]:
+    """List the fields whose QField value would replace a different value stored in the Directus record."""
+    return {
+        field: (record[field], value)
+        for field, value in observation.items()
+        if field in record and not same_stored_value(data_types.get(field), record[field], value)
+    }
+
+
+def _brief(value: object, limit: int = 60) -> str:
+    text = repr(value)
+    return text if len(text) <= limit else f"{text[: limit - 3]}..."
+
+
+def _print_changes(item: PreparedObservation, row: dict[str, object], overwrite: Overwrite) -> None:
+    print(
+        f"{item.project}/{item.filename} sample_id={item.sample_code} directus_id={overwrite.identifier}, "
+        f"date_updated={row.get('date_updated')}: {len(overwrite.changes)} field(s) differ"
+    )
+    for field, (stored, incoming) in overwrite.changes.items():
+        print(f"    {field}: Directus {_brief(stored)} -> QField {_brief(incoming)}")
+
+
+def _confirm_overwrite(count: int) -> bool:
+    print(
+        "\n!!! Answering y OVERWRITES EXISTING DATA IN DIRECTUS !!!\n"
+        f"In the {count} existing Directus record(s) listed above, each Directus value shown "
+        "is replaced by the QField value next to it.\n"
+        "Answering N or pressing Enter leaves every existing Directus record as it is."
+    )
+    try:
+        answer = input(f"Overwrite existing data in {count} Directus record(s)? [y/N] ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
 def approved_overwrites(
     prepared: list[PreparedObservation],
     collisions: dict[str, list[dict[str, object]]],
+    data_types: dict[str, str | None],
     args: argparse.Namespace,
-) -> dict[str, str | int]:
-    eligible: dict[str, str | int] = {}
+) -> dict[str, Overwrite]:
+    changed: dict[str, Overwrite] = {}
+    identical = 0
     for item in prepared:
         rows = collisions.get(item.sample_code)
         if not rows:
@@ -172,8 +271,13 @@ def approved_overwrites(
             elif not isinstance(identifier, (int, str)):
                 decision = "skip (missing Directus ID)"
             else:
-                eligible[item.sample_code] = identifier
-                decision = "eligible for overwrite"
+                changes = changed_fields(item.observation, row, data_types)
+                if changes:
+                    changed[item.sample_code] = Overwrite(identifier, changes)
+                    _print_changes(item, row, changed[item.sample_code])
+                else:
+                    identical += 1
+                continue
             print(
                 f"{item.project}/{item.filename} sample_id={item.sample_code} "
                 f"matches directus_id={identifier}, qfield_project={row.get('qfield_project')}, "
@@ -182,18 +286,14 @@ def approved_overwrites(
 
     print(
         f"Import preview: {len(prepared) - len(collisions)} new, "
-        f"{len(eligible)} eligible for overwrite, "
-        f"{len(collisions) - len(eligible)} existing sample IDs without a unique same-project target."
+        f"{len(changed)} existing with different values (listed above), "
+        f"{identical} existing with identical values (left untouched), "
+        f"{len(collisions) - len(changed) - identical} existing sample IDs without a unique same-project target."
     )
-    if args.interactive and eligible:
-        try:
-            answer = input(f"Overwrite the {len(eligible)} eligible Directus record(s) listed above? [y/N] ")
-        except EOFError:
-            answer = ""
-        if answer.strip().lower() in {"y", "yes"}:
-            return eligible
-    elif args.allow_existing_sample_id_overwrite:
-        return eligible
+    if args.interactive and changed:
+        return changed if _confirm_overwrite(len(changed)) else {}
+    if args.allow_existing_sample_id_overwrite:
+        return changed
     return {}
 
 
@@ -241,7 +341,8 @@ def main() -> None:
         directus_api=directus_api,
         sample_codes=(item.sample_code for item in prepared),
     )
-    overwrite_ids = approved_overwrites(prepared, collisions, args)
+    data_types = field_data_types(session, f"{directus_instance}/fields/{collection_name}")
+    overwrites = approved_overwrites(prepared, collisions, data_types, args)
 
     created = 0
     updated = 0
@@ -249,19 +350,21 @@ def main() -> None:
     unconfirmed = 0
     for item in prepared:
         if item.sample_code in collisions:
-            if item.sample_code not in overwrite_ids:
+            overwrite = overwrites.get(item.sample_code)
+            if overwrite is None:
                 skipped += 1
                 continue
 
             target = {
-                "id": {"_eq": overwrite_ids[item.sample_code]},
+                "id": {"_eq": overwrite.identifier},
                 "sample_id": {"_eq": item.sample_code},
                 "qfield_project": {"_eq": item.project},
             }
+            replacement = {field: incoming for field, (_stored, incoming) in overwrite.changes.items()}
             response_patch = session.patch(
                 url=directus_api,
                 params={"fields": "id"},
-                json={"query": {"filter": target}, "data": item.observation},
+                json={"query": {"filter": target}, "data": replacement},
                 timeout=(10, 120),
             )
             if response_patch.status_code not in (200, 204):

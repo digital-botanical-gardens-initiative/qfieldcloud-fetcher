@@ -72,7 +72,7 @@ sudo chmod -R g+w /path/to/your/newly/created/folder
 
 Choose projects in the terminal. For Macedonia alone, enter `P`, then `macedonia`. Each selected project goes through its own CSV staging, Directus import and picture processing. The terminal shows the project and step number. Set `NO_COLOR=1` for plain output.
 
-Directus checks incoming sample IDs and asks before overwriting eligible existing records. Press Enter to keep existing records and import new ones. The final photo step asks separately before deleting eligible originals from QFieldCloud. Press Enter to keep them. The launcher keeps the Nextcloud raw copies either way.
+Directus checks incoming sample IDs. For existing records whose stored values differ from QField, it lists each changed field and asks before overwriting that data in Directus. Records with identical values are left untouched without a question. Press Enter to keep existing records and import new ones. The final photo step asks separately before deleting eligible originals from QFieldCloud. Press Enter to keep them. The launcher keeps the Nextcloud raw copies either way.
 
 For an unattended preview, including from cron, use `./qfieldcloud_fetcher/launcher.sh --dry-run`. It reports the proposed projects without downloading files or running the import. Find the run output in `LOGS_PATH/pipeline_latest.log`.
 
